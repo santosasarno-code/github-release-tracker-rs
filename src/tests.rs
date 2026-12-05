@@ -161,7 +161,7 @@ fn proj(owner: &str, repo: &str) -> Project {
 }
 
 fn rel(id: i64, tag: &str, date: &str) -> Release {
-    Release { id: Id::Int(id), tag: tag.into(), name: String::new(), published_at: date.into(), url: String::new(), prerelease: false, source: "release".into() }
+    Release { id: Id::Int(id), tag: tag.into(), name: String::new(), published_at: date.into(), url: String::new(), prerelease: false, source: "release".into(), unpublished: false }
 }
 
 #[test]
@@ -464,7 +464,7 @@ mod filter_tests {
         let mut p = super::proj(owner, repo);
         p.title = repo.to_string();
         p.custom_name = custom.map(|c| c.to_string());
-        p.latest = release.map(|r| Release { id: Id::Str(r.to_string()), tag: r.to_string(), name: r.to_string(), published_at: String::new(), url: String::new(), prerelease: false, source: "release".into() });
+        p.latest = release.map(|r| Release { id: Id::Str(r.to_string()), tag: r.to_string(), name: r.to_string(), published_at: String::new(), url: String::new(), prerelease: false, source: "release".into(), unpublished: false });
         p.seen_id = seen.map(|s| Id::Str(s.to_string()));
         p.error = err.map(|e| e.to_string());
         p
@@ -688,5 +688,324 @@ mod v24_tests {
         assert!(!data_to_json(&Data::default()).contains("window"));
         let bad = text.replace("\"x\": -5", "\"x\": \"no\"");
         assert_eq!(parse_data(&bad).unwrap().settings.window, None);
+    }
+}
+
+// ---------------------------------------------------------------------------
+// v2.5.0: token file
+// ---------------------------------------------------------------------------
+mod v25_token_tests {
+    use super::*;
+    use crate::tokenfile::{self, Content, Loaded};
+
+    fn tmp(name: &str) -> std::path::PathBuf {
+        let d = std::env::temp_dir().join(format!("grt_tok_{}_{}", std::process::id(), name));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        d
+    }
+    // stand-in for DPAPI: reversible, not the identity
+    fn prot(b: &[u8]) -> Option<Vec<u8>> {
+        Some(b.iter().rev().map(|x| x ^ 0x5a).collect())
+    }
+    fn unprot(b: &[u8]) -> Option<Vec<u8>> {
+        Some(b.iter().rev().map(|x| x ^ 0x5a).collect())
+    }
+    fn refuse(_: &[u8]) -> Option<Vec<u8>> {
+        None
+    }
+
+    #[test]
+    fn format_roundtrip_and_garbage() {
+        let text = tokenfile::encode_dpapi(&[0, 1, 254, 255]);
+        assert_eq!(text, "GRTTOKEN1 dpapi 0001feff\n");
+        assert_eq!(tokenfile::decode(&text), Some(Content::Dpapi(vec![0, 1, 254, 255])));
+        assert_eq!(tokenfile::decode("GRTTOKEN1 plain ghp_abc\n"), Some(Content::Plain("ghp_abc".into())));
+        assert_eq!(tokenfile::decode("\u{feff}GRTTOKEN1 plain ghp_abc\r\n"), Some(Content::Plain("ghp_abc".into())));
+        for bad in ["", "ghp_abc", "GRTTOKEN2 dpapi 00", "GRTTOKEN1 dpapi", "GRTTOKEN1 dpapi zz", "GRTTOKEN1 dpapi 123", "GRTTOKEN1 plain ", "GRTTOKEN1 other 00"] {
+            assert_eq!(tokenfile::decode(bad), None, "{:?}", bad);
+        }
+    }
+
+    #[test]
+    fn save_load_and_remove() {
+        let d = tmp("save");
+        assert_eq!(tokenfile::load(&d, &unprot), Loaded::Missing);
+        tokenfile::save(&d, "ghp_secret_123", &prot, &unprot).unwrap();
+        let raw = std::fs::read_to_string(tokenfile::path(&d)).unwrap();
+        assert!(raw.starts_with("GRTTOKEN1 dpapi "));
+        assert!(!raw.contains("ghp_secret_123"));
+        assert_eq!(tokenfile::load(&d, &unprot), Loaded::Token("ghp_secret_123".into()));
+        // replaced, not appended
+        tokenfile::save(&d, "ghp_other", &prot, &unprot).unwrap();
+        assert_eq!(tokenfile::load(&d, &unprot), Loaded::Token("ghp_other".into()));
+        // no temp file left behind
+        assert!(!d.join("github-token.dat.tmp").exists());
+        // an empty token removes the file; removing twice is fine
+        tokenfile::save(&d, "", &prot, &unprot).unwrap();
+        assert_eq!(tokenfile::load(&d, &unprot), Loaded::Missing);
+        tokenfile::save(&d, "", &prot, &unprot).unwrap();
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn save_fails_when_it_cannot_encrypt_or_verify() {
+        let d = tmp("fail");
+        assert!(tokenfile::save(&d, "ghp_x", &refuse, &unprot).is_err());
+        assert!(!tokenfile::path(&d).exists());
+        // encrypts fine but cannot be read back: reported as an error
+        assert!(tokenfile::save(&d, "ghp_x", &prot, &refuse).is_err());
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn startup_migrates_a_token_from_projects_json() {
+        let d = tmp("migrate");
+        let s = tokenfile::startup(&d, "  ghp_old  ", &prot, &unprot);
+        assert_eq!(s, tokenfile::Startup { token: "ghp_old".into(), moved: true, note: None });
+        assert_eq!(tokenfile::load(&d, &unprot), Loaded::Token("ghp_old".into()));
+        // the next start (projects.json has no token any more) just reads the file
+        let s = tokenfile::startup(&d, "", &prot, &unprot);
+        assert_eq!(s, tokenfile::Startup { token: "ghp_old".into(), moved: false, note: None });
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn a_token_in_projects_json_is_newer_than_the_file() {
+        // an older version was run after this one and saved a new token in projects.json
+        let d = tmp("newer");
+        tokenfile::save(&d, "ghp_file", &prot, &unprot).unwrap();
+        let s = tokenfile::startup(&d, "ghp_json", &prot, &unprot);
+        assert_eq!(s.token, "ghp_json");
+        assert!(s.moved);
+        assert_eq!(tokenfile::load(&d, &unprot), Loaded::Token("ghp_json".into()));
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn a_failed_migration_keeps_the_token_in_projects_json() {
+        let d = tmp("keep");
+        let s = tokenfile::startup(&d, "ghp_old", &refuse, &unprot);
+        assert_eq!(s.token, "ghp_old"); // still usable in this session
+        assert!(!s.moved); // so projects.json must keep it
+        assert!(s.note.is_some());
+        assert!(!tokenfile::path(&d).exists());
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn a_file_from_another_user_is_reported_and_left_alone() {
+        let d = tmp("other");
+        tokenfile::save(&d, "ghp_mine", &prot, &unprot).unwrap();
+        let before = std::fs::read(tokenfile::path(&d)).unwrap();
+        let s = tokenfile::startup(&d, "", &prot, &refuse);
+        assert_eq!(s.token, "");
+        assert!(!s.moved);
+        assert!(s.note.unwrap().contains("Enter it again"));
+        assert_eq!(std::fs::read(tokenfile::path(&d)).unwrap(), before);
+        // damaged file
+        std::fs::write(tokenfile::path(&d), "garbage").unwrap();
+        assert_eq!(tokenfile::load(&d, &unprot), Loaded::Unreadable);
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn a_plain_file_from_the_python_edition_on_linux_is_readable() {
+        let d = tmp("plain");
+        std::fs::write(tokenfile::path(&d), "GRTTOKEN1 plain ghp_linux\n").unwrap();
+        assert_eq!(tokenfile::startup(&d, "", &prot, &unprot).token, "ghp_linux");
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn projects_json_is_written_without_the_token() {
+        let mut data = Data::default();
+        data.settings.token = "ghp_secret".into();
+        assert!(data_to_json(&data).contains("ghp_secret"));
+        let clean = data_to_json_no_token(&data);
+        assert!(!clean.contains("ghp_secret"));
+        // still a valid projects.json with an empty token field
+        let back = parse_data(&clean).unwrap();
+        assert_eq!(back.settings.token, "");
+        assert_eq!(data.settings.token, "ghp_secret"); // the in-memory data is untouched
+    }
+}
+
+mod v25_copy_tests {
+    use super::*;
+
+    fn proj(tag: &str, name: &str, pre: bool, source: &str) -> Project {
+        let mut p = normalize_project(&json!({"owner":"o","repo":"r","title":"r"})).unwrap();
+        p.latest = Some(Release { id: Id::Str(tag.into()), tag: tag.into(), name: name.into(), published_at: "2026-11-26T10:00:00Z".into(), url: "https://github.com/o/r/releases/tag/x".into(), prerelease: pre, source: source.into(), unpublished: false });
+        p
+    }
+
+    #[test]
+    fn copies_what_the_column_shows() {
+        let a = proj("v0.5.2", "", false, "feed");
+        let b = proj("v1.0.0-rc1", "", true, "release");
+        let c = proj("v2", "", false, "tag");
+        let d = proj("", "Nightly build", false, "release");
+        assert_eq!(copy_version_text(&[&a]), ("v0.5.2".to_string(), 1, 0));
+        assert_eq!(copy_version_text(&[&b]).0, "v1.0.0-rc1 (pre-release)");
+        assert_eq!(copy_version_text(&[&c]).0, "v2 (tag)");
+        assert_eq!(copy_version_text(&[&d]).0, "Nightly build");
+        // several: one line each, in the order given
+        assert_eq!(copy_version_text(&[&a, &b, &c]).0, "v0.5.2\r\nv1.0.0-rc1 (pre-release)\r\nv2 (tag)");
+    }
+
+    #[test]
+    fn projects_without_a_release_are_skipped() {
+        let a = proj("v1", "", false, "feed");
+        let mut none = proj("v1", "", false, "feed");
+        none.latest = None;
+        let (t, copied, skipped) = copy_version_text(&[&none, &a, &none]);
+        assert_eq!((t.as_str(), copied, skipped), ("v1", 1, 2));
+        assert_eq!(copy_version_status(&t, copied, skipped), "Copied 1 version(s) (2 without a release skipped).");
+        assert_eq!(copy_version_status("v1", 1, 0), "Copied: v1");
+        assert_eq!(copy_version_status("a\r\nb", 2, 0), "Copied 2 version(s).");
+        let (t, copied, skipped) = copy_version_text(&[&none]);
+        assert_eq!((t.as_str(), copied, skipped), ("", 0, 1));
+        assert_eq!(copy_version_status(&t, copied, skipped), "No release to copy.");
+    }
+
+    #[test]
+    fn copies_the_latest_release_even_when_the_update_is_not_marked_seen() {
+        let mut p = proj("v2.0.0", "", false, "feed");
+        p.seen_id = Some(Id::Str("v1.0.0".into()));
+        p.seen_tag = Some("v1.0.0".into());
+        assert!(has_update(&p));
+        assert_eq!(copy_version_text(&[&p]).0, "v2.0.0");
+    }
+}
+
+mod v25_unpublished_tests {
+    use super::*;
+
+    fn feed_release(tag: &str) -> Release {
+        Release { id: Id::Str(format!("tag:github.com,2008:Repository/1/{}", tag)), tag: tag.into(), name: tag.into(), published_at: "2026-11-26T20:58:54+07:00".into(), url: format!("https://github.com/o/r/releases/tag/{}", tag), prerelease: false, source: "feed".into(), unpublished: false }
+    }
+    fn no_release() -> Result<Value, GitHubError> {
+        Err(GitHubError::not_found())
+    }
+    fn the_release() -> Result<Value, GitHubError> {
+        Ok(json!({"id": 99, "tag_name": "v0.5.2", "draft": false, "body": "notes"}))
+    }
+
+    #[test]
+    fn a_new_bare_tag_is_marked_and_costs_one_call() {
+        let net = MockNet::new(Ok(String::new())).on("/repos/o/r/releases/tags/v0.5.2", no_release());
+        let prev = feed_release("devel-build");
+        let r = check_published(&net, "o", "r", "", Some(&prev), feed_release("v0.5.2"));
+        assert!(r.unpublished);
+        assert_eq!(net.calls.borrow().len(), 1);
+        assert_eq!(net.calls.borrow()[0], "/repos/o/r/releases/tags/v0.5.2");
+    }
+
+    #[test]
+    fn a_new_real_release_is_not_marked() {
+        let net = MockNet::new(Ok(String::new())).on("/repos/o/r/releases/tags/v0.5.2", the_release());
+        let r = check_published(&net, "o", "r", "", None, feed_release("v0.5.2"));
+        assert!(!r.unpublished);
+    }
+
+    #[test]
+    fn nothing_changed_costs_nothing() {
+        let net = MockNet::new(Ok(String::new()));
+        let prev = feed_release("v1.0.0");
+        let r = check_published(&net, "o", "r", "", Some(&prev), feed_release("v1.0.0"));
+        assert!(!r.unpublished);
+        assert!(net.calls.borrow().is_empty());
+    }
+
+    #[test]
+    fn a_pending_tag_is_looked_at_again_until_the_release_exists() {
+        let mut prev = feed_release("v0.5.2");
+        prev.unpublished = true;
+        // still a bare tag
+        let net = MockNet::new(Ok(String::new())).on("/repos/o/r/releases/tags/", no_release());
+        assert!(check_published(&net, "o", "r", "", Some(&prev), feed_release("v0.5.2")).unpublished);
+        // the release is there now
+        let net = MockNet::new(Ok(String::new())).on("/repos/o/r/releases/tags/", the_release());
+        assert!(!check_published(&net, "o", "r", "", Some(&prev), feed_release("v0.5.2")).unpublished);
+        // a draft is not published
+        let net = MockNet::new(Ok(String::new())).on("/repos/o/r/releases/tags/", Ok(json!({"draft": true})));
+        assert!(check_published(&net, "o", "r", "", Some(&prev), feed_release("v0.5.2")).unpublished);
+    }
+
+    #[test]
+    fn when_the_answer_is_unknown_new_entries_are_shown_as_they_are_and_pending_ones_stay_pending() {
+        let limited = || MockNet::new(Ok(String::new())).on("/repos/", Err(GitHubError::RateLimit("limit".into())));
+        let r = check_published(&limited(), "o", "r", "", None, feed_release("v1"));
+        assert!(!r.unpublished);
+        let mut prev = feed_release("v1");
+        prev.unpublished = true;
+        let r = check_published(&limited(), "o", "r", "", Some(&prev), feed_release("v1"));
+        assert!(r.unpublished);
+        let net = MockNet::new(Ok(String::new())).on("/repos/", Err(GitHubError::Network("offline".into())));
+        assert!(!check_published(&net, "o", "r", "", None, feed_release("v1")).unpublished);
+    }
+
+    #[test]
+    fn only_feed_entries_are_checked() {
+        let net = MockNet::new(Ok(String::new()));
+        let mut api = feed_release("v1");
+        api.source = "release".into();
+        assert!(!check_published(&net, "o", "r", "", None, api).unpublished);
+        let mut tag = feed_release("v1");
+        tag.source = "tag".into();
+        assert!(!check_published(&net, "o", "r", "", None, tag).unpublished);
+        assert!(net.calls.borrow().is_empty());
+    }
+
+    #[test]
+    fn tag_with_odd_characters_is_quoted_in_the_request() {
+        let net = MockNet::new(Ok(String::new())).on("/repos/o/r/releases/tags/", the_release());
+        check_published(&net, "o", "r", "", None, feed_release("release/v1 beta"));
+        assert_eq!(net.calls.borrow()[0], "/repos/o/r/releases/tags/release%2Fv1%20beta");
+    }
+
+    #[test]
+    fn label_and_status_say_it_is_only_a_tag() {
+        let mut p = normalize_project(&json!({"owner":"o","repo":"r","title":"r"})).unwrap();
+        let mut l = feed_release("v0.5.2");
+        l.unpublished = true;
+        p.latest = Some(l);
+        p.seen_id = Some(Id::Str("devel-build".into()));
+        p.seen_tag = Some("devel-build".into());
+        assert_eq!(release_label(&p), "v0.5.2 (tag)");
+        assert_eq!(status_text(&p), "Update available: devel-build -> v0.5.2 (release not published yet)");
+        // still an update (so it is not missed), and the flag is saved and loaded
+        assert!(has_update(&p));
+        let back = normalize_project(&serde_json::to_value(&p).unwrap()).unwrap();
+        assert!(back.latest.as_ref().unwrap().unpublished);
+        // once the Release exists the notes disappear and the label is the plain tag
+        p.latest = Some(feed_release("v0.5.2"));
+        assert_eq!(release_label(&p), "v0.5.2");
+        assert_eq!(status_text(&p), "Update available: devel-build -> v0.5.2");
+        // never written when false
+        assert!(!serde_json::to_string(&p).unwrap().contains("unpublished"));
+    }
+}
+
+mod v25_network_text_tests {
+    use super::*;
+
+    #[test]
+    fn certificate_errors_explain_the_usual_causes() {
+        for code in [12038u32, 12045, 12057, 12157, 12169, 12170, 12175, 12179] {
+            let t = network_error_text(code);
+            assert!(t.starts_with("Network error: cannot verify the server's security certificate"), "{}", t);
+            assert!(t.contains("antivirus") && t.contains("Windows Update") && t.contains(&format!("code {}", code)), "{}", t);
+        }
+        assert!(network_error_text(12037).contains("date and time"));
+    }
+
+    #[test]
+    fn offline_and_timeout_and_unknown() {
+        assert!(network_error_text(12007).contains("internet connection"));
+        assert!(network_error_text(12029).contains("firewall"));
+        assert!(network_error_text(12002).contains("timed out"));
+        assert_eq!(network_error_text(1), "Network error: request failed (code 1).");
     }
 }

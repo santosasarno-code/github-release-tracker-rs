@@ -5,3 +5,7 @@ projects.json.bak
 projects.json.tmp
 *.sha256
 *.log
+google-oauth.json
+google-drive.dat
+github-token.dat
+google-drive-info.json

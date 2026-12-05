@@ -1,7 +1,7 @@
 //! HTTPS through WinHTTP: no extra libraries, uses the Windows certificate store and proxy settings.
 
 use crate::winutil::*;
-use github_release_tracker::{GitHubError, Net};
+use github_release_tracker::{network_error_text, GitHubError, Net};
 use serde_json::Value;
 use std::ffi::c_void;
 use std::ptr::{null, null_mut};
@@ -37,14 +37,7 @@ struct Response {
 }
 
 fn net_error(code: u32) -> GitHubError {
-    let why = match code {
-        12002 => "the request timed out",
-        12007 | 12029 => "cannot reach the server (no internet connection, or it is blocked)",
-        12175 | 12157 => "secure connection failed",
-        12038 => "certificate error (the server's certificate is not trusted)",
-        _ => "request failed",
-    };
-    GitHubError::Network(format!("Network error: {} (code {}).", why, code))
+    GitHubError::Network(network_error_text(code))
 }
 
 impl WinHttpNet {
@@ -120,6 +113,63 @@ impl WinHttpNet {
             }
             Ok(Response { status, remaining, reset, body })
         }
+    }
+}
+
+impl WinHttpNet {
+    /// Generic HTTPS request for the Google Drive backup (any method, headers and body).
+    fn raw_request(&self, method: &str, url: &str, headers: &[(String, String)], body: &[u8]) -> Result<github_release_tracker::cloud::HttpResponse, String> {
+        let rest = url.strip_prefix("https://").ok_or("Only https addresses are allowed.")?;
+        let (host, path) = match rest.find('/') {
+            Some(i) => (&rest[..i], &rest[i..]),
+            None => (rest, "/"),
+        };
+        if self.session.is_null() {
+            return Err("Network error: could not start WinHTTP.".into());
+        }
+        unsafe {
+            let conn = Handle(WinHttpConnect(self.session, w(host).as_ptr(), 443, 0));
+            if conn.0.is_null() {
+                return Err(net_error(GetLastError()).to_string());
+            }
+            let req = Handle(WinHttpOpenRequest(conn.0, w(method).as_ptr(), w(path).as_ptr(), null(), null(), null_mut(), WINHTTP_FLAG_SECURE));
+            if req.0.is_null() {
+                return Err(net_error(GetLastError()).to_string());
+            }
+            let hdr: String = headers.iter().map(|(k, v)| format!("{}: {}\r\n", k, v)).collect();
+            let h = w(&hdr);
+            let (bp, bl) = if body.is_empty() { (null(), 0u32) } else { (body.as_ptr() as *const c_void, body.len() as u32) };
+            if WinHttpSendRequest(req.0, h.as_ptr(), u32::MAX, bp, bl, bl, 0) == 0 || WinHttpReceiveResponse(req.0, null_mut()) == 0 {
+                return Err(net_error(GetLastError()).to_string());
+            }
+            let mut status: u32 = 0;
+            let mut size = 4u32;
+            if WinHttpQueryHeaders(req.0, WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER, null(), &mut status as *mut u32 as *mut c_void, &mut size, null_mut()) == 0 {
+                return Err(net_error(GetLastError()).to_string());
+            }
+            let mut out = Vec::new();
+            let mut chunk = vec![0u8; 16 * 1024];
+            loop {
+                let mut read = 0u32;
+                if WinHttpReadData(req.0, chunk.as_mut_ptr() as *mut c_void, chunk.len() as u32, &mut read) == 0 {
+                    return Err(net_error(GetLastError()).to_string());
+                }
+                if read == 0 {
+                    break;
+                }
+                out.extend_from_slice(&chunk[..read as usize]);
+                if out.len() > MAX_BODY {
+                    return Err("The server's answer was too large.".into());
+                }
+            }
+            Ok(github_release_tracker::cloud::HttpResponse { status: status as u16, body: out })
+        }
+    }
+}
+
+impl github_release_tracker::cloud::HttpClient for WinHttpNet {
+    fn request(&self, method: &str, url: &str, headers: &[(String, String)], body: &[u8]) -> Result<github_release_tracker::cloud::HttpResponse, String> {
+        self.raw_request(method, url, headers, body)
     }
 }
 

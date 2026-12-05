@@ -16,6 +16,7 @@ const ID_TOKEN: i32 = 301;
 const ID_NOTE: i32 = 302;
 const ID_LAUNCH: i32 = 303;
 const ID_ABOUT: i32 = 304;
+const ID_GDRIVE: i32 = 307;
 const ID_SAVE: i32 = 305;
 const ID_CANCEL: i32 = 306;
 const ID_COPYVER: i32 = 401;
@@ -24,12 +25,19 @@ const ID_LINK: i32 = 403;
 const ID_ICON: i32 = 404;
 const ID_HEAD: i32 = 405;
 
-struct Dlg {
-    app: *const App,
-    done: Cell<bool>,
+pub(crate) struct Dlg {
+    pub app: *const App,
+    pub done: Cell<bool>,
     save: Cell<bool>,
     brush: Cell<HBRUSH>,
     field: Cell<HBRUSH>,
+    pub cloud: crate::gdrive::Cloud,
+}
+
+impl Dlg {
+    pub fn new(app: &App) -> Dlg {
+        Dlg { app, done: Cell::new(false), save: Cell::new(false), brush: Cell::new(null_mut()), field: Cell::new(null_mut()), cloud: Default::default() }
+    }
 }
 
 fn register(app: &App) {
@@ -60,7 +68,7 @@ fn token_frame(app: &App) -> RECT {
     RECT { left: app.s(14), top: app.s(36), right: app.s(14 + 412), bottom: app.s(36 + 26) }
 }
 
-unsafe fn child(dlg: HWND, app: &App, class: &str, text: &str, style: u32, ex: u32, id: i32, x: i32, y: i32, wd: i32, h: i32) -> HWND {
+pub(crate) unsafe fn child(dlg: HWND, app: &App, class: &str, text: &str, style: u32, ex: u32, id: i32, x: i32, y: i32, wd: i32, h: i32) -> HWND {
     let s = |v: i32| app.s(v);
     let hw = CreateWindowExW(ex, w(class).as_ptr(), w(text).as_ptr(), WS_CHILD | WS_VISIBLE | style, s(x), s(y), s(wd), s(h), dlg, id as usize as HMENU, app.hinst, null());
     SendMessageW(hw, WM_SETFONT, app.fonts.get().ui as usize, 1);
@@ -72,7 +80,7 @@ unsafe fn child(dlg: HWND, app: &App, class: &str, text: &str, style: u32, ex: u
     hw
 }
 
-unsafe fn make_dialog(app: &App, parent: HWND, title: &str, cw: i32, ch: i32, state: &Dlg) -> HWND {
+pub(crate) unsafe fn make_dialog(app: &App, parent: HWND, title: &str, cw: i32, ch: i32, state: &Dlg) -> HWND {
     register(app);
     let mut rc = RECT { left: 0, top: 0, right: app.s(cw), bottom: app.s(ch) };
     let style = WS_POPUP | WS_CAPTION | WS_SYSMENU;
@@ -85,7 +93,7 @@ unsafe fn make_dialog(app: &App, parent: HWND, title: &str, cw: i32, ch: i32, st
     CreateWindowExW(WS_EX_DLGMODALFRAME, w("GRT_Dialog").as_ptr(), w(title).as_ptr(), style | WS_CLIPCHILDREN, x.max(0), y.max(0), ww, wh, parent, null_mut(), app.hinst, state as *const Dlg as *const std::ffi::c_void)
 }
 
-unsafe fn run_modal(parent: HWND, dlg: HWND, st: &Dlg, app: &App) {
+pub(crate) unsafe fn run_modal(parent: HWND, dlg: HWND, st: &Dlg, app: &App) {
     app.set_titlebar(dlg, app.dark.get());
     EnableWindow(parent, 0);
     ShowWindow(dlg, SW_SHOW);
@@ -113,7 +121,7 @@ unsafe fn run_modal(parent: HWND, dlg: HWND, st: &Dlg, app: &App) {
 pub fn show_settings(app: &App) {
     unsafe {
         let parent = app.hwnd.get();
-        let st = Dlg { app, done: Cell::new(false), save: Cell::new(false), brush: Cell::new(null_mut()), field: Cell::new(null_mut()) };
+        let st = Dlg::new(app);
         let dlg = make_dialog(app, parent, "Settings", 440, 236, &st);
         if dlg.is_null() {
             return;
@@ -128,12 +136,13 @@ pub fn show_settings(app: &App) {
         SendMessageW(edit, EM_SETLIMIT, 200, 0);
         child(
             dlg, app, "STATIC",
-            "Not needed for normal use: releases are read from GitHub's public feed. A token only helps if the feed is blocked or for stable-only mode. It is stored in plain text in projects.json and is never written to exported files.",
+            "Not needed for normal use: releases are read from GitHub's public feed. A token only helps if the feed is blocked or for stable-only mode. It is stored encrypted for your Windows user (github-token.dat), never in projects.json or exported files.",
             SS_LEFT as u32, 0, ID_NOTE, 14, 68, 412, 74,
         );
         let cb = child(dlg, app, "BUTTON", "Check for updates when the app starts", WS_TABSTOP | BS_AUTOCHECKBOX as u32, 0, ID_LAUNCH, 14, 148, 412, 22);
         SendMessageW(cb, BM_SETCHECK, if launch { BST_CHECKED } else { BST_UNCHECKED } as usize, 0);
         child(dlg, app, "BUTTON", "About", WS_TABSTOP | BS_PUSHBUTTON as u32, 0, ID_ABOUT, 14, 192, 84, 28);
+        child(dlg, app, "BUTTON", "Drive backup...", WS_TABSTOP | BS_PUSHBUTTON as u32, 0, ID_GDRIVE, 106, 192, 118, 28);
         child(dlg, app, "BUTTON", "Save", WS_TABSTOP | BS_DEFPUSHBUTTON as u32, 0, ID_SAVE, 426 - 84 - 8 - 84, 192, 84, 28);
         child(dlg, app, "BUTTON", "Cancel", WS_TABSTOP | BS_PUSHBUTTON as u32, 0, ID_CANCEL, 426 - 84, 192, 84, 28);
         SetFocus(edit);
@@ -152,7 +161,7 @@ unsafe fn run_modal_keep(parent: HWND, dlg: HWND, st: &Dlg, app: &App, _edit: HW
 
 pub fn show_about(app: &App, parent: HWND) {
     unsafe {
-        let st = Dlg { app, done: Cell::new(false), save: Cell::new(false), brush: Cell::new(null_mut()), field: Cell::new(null_mut()) };
+        let st = Dlg::new(app);
         // The address is long: measure it (font and DPI as they are now) and widen the window if needed.
         let hdc = GetDC(parent);
         let url_px = app.text_width(hdc, REPO_URL);
@@ -275,6 +284,8 @@ unsafe extern "system" fn dlg_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
                         d.settings.token = token.chars().take(200).collect();
                         d.settings.check_on_launch = launch;
                     }
+                    let saved_token = app.data.borrow().settings.token.clone();
+                    app.store_token(&saved_token);
                     app.persist();
                     app.set_status("Settings saved.");
                     st.save.set(true);
@@ -283,6 +294,8 @@ unsafe extern "system" fn dlg_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
                 ID_CANCEL | 2 | ID_CLOSE => st.done.set(true),
                 1 => st.done.set(true), // Enter in About
                 ID_ABOUT => show_about(app, hwnd),
+                ID_GDRIVE => crate::gdrive::show(app, hwnd),
+                i if (crate::gdrive::ID_FIRST..=crate::gdrive::ID_LAST).contains(&i) => crate::gdrive::on_command(app, st, hwnd, i),
                 ID_COPYVER => {
                     let t = format!("{} v{}", APP_NAME, APP_VERSION);
                     copy_to_clipboard(hwnd, &t);
@@ -293,11 +306,17 @@ unsafe extern "system" fn dlg_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
             }
             0
         }
+        WM_TIMER if wp == crate::gdrive::TIMER => {
+            crate::gdrive::on_timer(app, st, hwnd);
+            0
+        }
         WM_CLOSE => {
             st.done.set(true);
             0
         }
         WM_DESTROY => {
+            KillTimer(hwnd, crate::gdrive::TIMER);
+            st.cloud.cancel.store(true, std::sync::atomic::Ordering::Relaxed);
             for b in [st.brush.replace(null_mut()), st.field.replace(null_mut())] {
                 if !b.is_null() {
                     DeleteObject(b as HGDIOBJ);

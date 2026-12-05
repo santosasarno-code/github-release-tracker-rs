@@ -4,6 +4,8 @@
 //! update detection, safe import/export, sorting and status text. `projects.json` stays compatible
 //! with the Python version.
 
+pub mod cloud;
+pub mod tokenfile;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::cmp::Ordering;
@@ -91,6 +93,10 @@ pub struct Release {
     pub url: String,
     pub prerelease: bool,
     pub source: String, // "release" | "tag" | "feed"
+    /// The newest entry of the release feed is only a git tag so far: its Release (notes, files) is
+    /// not published yet. Only written when true.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub unpublished: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -425,16 +431,24 @@ pub fn status_text(p: &Project) -> String {
         Some(l) => l,
         None => return "No releases published".into(),
     };
-    if has_update(p) {
+    let base = if has_update(p) {
         let new = if !latest.tag.is_empty() { &latest.tag } else if !latest.name.is_empty() { &latest.name } else { "new release" };
         match &p.seen_tag {
             Some(old) if !old.is_empty() => format!("Update available: {} -> {}", old, new),
             _ => format!("Update available: {}", new),
         }
     } else {
-        "Up to date".into()
+        "Up to date".to_string()
+    };
+    if latest.unpublished {
+        format!("{} {}", base, UNPUBLISHED_NOTE)
+    } else {
+        base
     }
 }
+
+/// Shown after the status when the newest entry is only a tag whose Release is not published yet.
+pub const UNPUBLISHED_NOTE: &str = "(release not published yet)";
 
 /// 0 update, 1 error, 2 no releases, 3 up to date.
 pub fn status_rank(p: &Project) -> i32 {
@@ -514,12 +528,44 @@ pub fn release_label(p: &Project) -> String {
         None => return "-".into(),
     };
     let mut s = if !latest.tag.is_empty() { latest.tag.clone() } else { latest.name.clone() };
-    if latest.source == "tag" {
+    if latest.source == "tag" || latest.unpublished {
         s.push_str(" (tag)");
     } else if latest.prerelease {
         s.push_str(" (pre-release)");
     }
     if s.is_empty() { "-".into() } else { s }
+}
+
+/// "Copy version": exactly what the Current release column shows (including "(pre-release)" or
+/// "(tag)"), one line per project in list order. Projects without a release are skipped.
+/// Returns (text, copied, skipped).
+pub fn copy_version_text(projects: &[&Project]) -> (String, usize, usize) {
+    let mut lines = Vec::new();
+    let mut skipped = 0;
+    for p in projects {
+        let l = release_label(p);
+        if l == "-" {
+            skipped += 1;
+        } else {
+            lines.push(l);
+        }
+    }
+    (lines.join("\r\n"), lines.len(), skipped)
+}
+
+/// Status bar text after "Copy version".
+pub fn copy_version_status(text: &str, copied: usize, skipped: usize) -> String {
+    if copied == 0 {
+        return "No release to copy.".to_string();
+    }
+    if copied == 1 && skipped == 0 {
+        return format!("Copied: {}", text);
+    }
+    let mut s = format!("Copied {} version(s)", copied);
+    if skipped > 0 {
+        s.push_str(&format!(" ({} without a release skipped)", skipped));
+    }
+    s + "."
 }
 
 pub fn published_label(p: &Project) -> String {
@@ -575,6 +621,7 @@ fn normalize_release(v: Option<&Value>, base: &str, fallback: &str) -> Option<Re
         url: safe_url(r.get("url").and_then(|u| u.as_str()), base, fallback),
         prerelease: r.get("prerelease").map_or(false, truthy),
         source,
+        unpublished: r.get("unpublished") == Some(&Value::Bool(true)),
     })
 }
 
@@ -738,6 +785,14 @@ pub fn data_to_json(data: &Data) -> String {
     serde_json::to_string_pretty(data).unwrap_or_else(|_| "{}".into())
 }
 
+/// What is written to projects.json: the same, but with an empty token (the token lives in
+/// github-token.dat, see `tokenfile`).
+pub fn data_to_json_no_token(data: &Data) -> String {
+    let mut copy = data.clone();
+    copy.settings.token.clear();
+    data_to_json(&copy)
+}
+
 // ---------------------------------------------------------------------------
 // Sorting (same rules as the Python version)
 // ---------------------------------------------------------------------------
@@ -812,6 +867,7 @@ fn release_from_api(r: &Value) -> Release {
         url: s("html_url"),
         prerelease: r.get("prerelease").map_or(false, truthy),
         source: "release".into(),
+        unpublished: false,
     }
 }
 
@@ -878,6 +934,7 @@ fn newest_tag(net: &dyn Net, owner: &str, repo: &str, token: &str) -> Result<Opt
         published_at: String::new(),
         prerelease: false,
         source: "tag".into(),
+        unpublished: false,
     }))
 }
 
@@ -1020,7 +1077,60 @@ pub fn parse_feed(body: &str, owner: &str, repo: &str) -> Result<Option<Release>
         url: if href.is_empty() { format!("https://github.com/{}/{}/releases", owner, repo) } else { href },
         prerelease: false, // not reported by the feed
         source: "feed".into(),
+        unpublished: false,
     }))
+}
+
+/// What a failed WinHTTP request says, by its error code. Certificate problems get an explanation
+/// of the usual causes (antivirus HTTPS scanning, proxy / VPN, wrong date, outdated Windows
+/// certificates), because the raw error alone does not help anyone.
+pub fn network_error_text(code: u32) -> String {
+    match code {
+        12002 => format!("Network error: the request timed out (code {}). Try again in a moment.", code),
+        12007 | 12029 => format!("Network error: cannot reach the server (code {}). Check the internet connection, firewall or proxy.", code),
+        12037 => format!(
+            "Network error: the server's security certificate is not valid yet or has expired (code {}). Check that this PC's date and time are correct.",
+            code
+        ),
+        12038 | 12045 | 12057 | 12157 | 12169 | 12170 | 12175 | 12179 => format!(
+            "Network error: cannot verify the server's security certificate (code {}). Usually caused by antivirus HTTPS scanning, a VPN or proxy, a wrong date or time, or Windows not having the needed root certificate yet (run Windows Update, or open the site once in Edge).",
+            code
+        ),
+        _ => format!("Network error: request failed (code {}).", code),
+    }
+}
+
+/// Does the Release for this tag exist? Some(true) / Some(false), None when it cannot be told
+/// (rate limit, network, ...). Drafts do not count as published.
+pub fn release_is_published(net: &dyn Net, owner: &str, repo: &str, tag: &str, token: &str) -> Option<bool> {
+    match net.api_get(&format!("/repos/{}/{}/releases/tags/{}", owner, repo, url_quote(tag)), token) {
+        Ok(v) => Some(v.get("draft") != Some(&Value::Bool(true))),
+        Err(GitHubError::NotFound(_)) => Some(false),
+        Err(_) => None,
+    }
+}
+
+/// The release feed also lists tags that have no Release yet (a project may push the tag first and
+/// publish the Release with its notes and files hours later). Checks, only when it can matter,
+/// whether the newest feed entry is such a bare tag, and marks it `unpublished`:
+///   - the entry is new (differs from `prev`), or
+///   - it was a bare tag at the last check (so it is looked at again until the Release exists).
+/// It costs one API call, only in those two cases. If the answer cannot be had, a new entry is
+/// shown as it is and a pending one stays pending.
+pub fn check_published(net: &dyn Net, owner: &str, repo: &str, token: &str, prev: Option<&Release>, mut latest: Release) -> Release {
+    if latest.source != "feed" || latest.tag.is_empty() {
+        return latest;
+    }
+    let was_pending = prev.map_or(false, |p| p.unpublished && p.tag == latest.tag);
+    let is_new = prev.map_or(true, |p| p.id != latest.id && p.tag != latest.tag);
+    if !(is_new || was_pending) {
+        return latest;
+    }
+    latest.unpublished = match release_is_published(net, owner, repo, &latest.tag, token) {
+        Some(published) => !published,
+        None => was_pending,
+    };
+    latest
 }
 
 pub fn fetch_latest_from_feed(net: &dyn Net, owner: &str, repo: &str) -> Result<Option<Release>, GitHubError> {
@@ -1228,6 +1338,7 @@ fn host_release(base: &str, kind: &str, owner: &str, repo: &str, r: &Value) -> O
         url: safe_url(url.and_then(|v| v.as_str()), base, &fallback),
         prerelease: pre,
         source: "release".into(),
+        unpublished: false,
         tag,
     })
 }

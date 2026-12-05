@@ -56,6 +56,7 @@ const M_REMOVE: u32 = 207;
 const M_CHECKSEL: u32 = 209;
 const M_FAV: u32 = 210;
 const M_COPY: u32 = 208;
+const M_COPYVER: u32 = 211;
 // private window messages
 const WM_JOB: u32 = WM_APP + 1;
 const WM_RELAYOUT: u32 = WM_APP + 2;
@@ -169,13 +170,16 @@ pub struct App {
     busy: Cell<bool>,
     suppress: Cell<bool>,
     col_base: RefCell<Vec<i32>>, // preferred widths at 96 DPI
-    net: Arc<WinHttpNet>,
-    data_path: PathBuf,
+    pub net: Arc<WinHttpNet>,
+    pub data_path: PathBuf,
     sort_col: RefCell<String>,
     sort_asc: Cell<bool>,
     tip_text: RefCell<Vec<u16>>,
     pending_rename: RefCell<Option<(String, String)>>,
     status_text: RefCell<String>,
+    /// True only when the token could not be moved out of projects.json (it is then kept there).
+    pub token_in_json: Cell<bool>,
+    startup_note: RefCell<Option<String>>,
     pencil: Cell<HWND>,
     pencil_row: Cell<isize>,
     entry_frame: Cell<RECT>,
@@ -255,7 +259,13 @@ pub fn make_font(face: &str, pt: i32, weight: i32, dpi: u32) -> HFONT {
 impl App {
     pub fn new(hinst: HINSTANCE) -> App {
         let data_path = data_file();
-        let data = load_data(&data_path);
+        let mut data = load_data(&data_path);
+        // The token lives in github-token.dat; one still found in projects.json is moved there.
+        let dir = data_path.parent().map(|p| p.to_path_buf()).unwrap_or_default();
+        let legacy = data.settings.token.trim().to_string();
+        let started = tokenfile::startup(&dir, &legacy, &|b| dpapi(b, true), &|b| dpapi(b, false));
+        data.settings.token = started.token.clone();
+        let token_in_json = !legacy.is_empty() && !started.moved;
         let dark = match data.settings.theme.as_str() {
             "dark" => true,
             "light" => false,
@@ -263,7 +273,7 @@ impl App {
         };
         let sort_col = data.settings.sort_col.clone();
         let sort_asc = data.settings.sort_asc;
-        App {
+        let app = App {
             hinst,
             hwnd: Cell::new(null_mut()),
             ctl: Cell::new(null_ctl()),
@@ -288,7 +298,13 @@ impl App {
             entry_frame: Cell::new(RECT { left: 0, top: 0, right: 0, bottom: 0 }),
             filter_frame: Cell::new(RECT { left: 0, top: 0, right: 0, bottom: 0 }),
             filter_kind: RefCell::new("all".to_string()),
+            token_in_json: Cell::new(token_in_json),
+            startup_note: RefCell::new(started.note.clone()),
+        };
+        if started.moved {
+            app.persist(); // rewrite projects.json without the token
         }
+        app
     }
 
     pub fn pal(&self) -> Palette {
@@ -917,9 +933,22 @@ impl App {
     }
 
     pub fn persist(&self) {
-        let text = data_to_json(&self.data.borrow());
+        let text = if self.token_in_json.get() { data_to_json(&self.data.borrow()) } else { data_to_json_no_token(&self.data.borrow()) };
         if let Err(e) = write_atomic(&self.data_path, &text) {
             message_box(self.hwnd.get(), &format!("Could not save projects.json:\n{}", e), MB_OK | MB_ICONERROR);
+        }
+    }
+
+    /// Stores the token from Settings in github-token.dat (empty = remove it). If that fails the
+    /// token is kept in projects.json instead so that it is not lost, and the user is told.
+    pub fn store_token(&self, token: &str) {
+        let dir = self.data_path.parent().map(|p| p.to_path_buf()).unwrap_or_default();
+        match tokenfile::save(&dir, token, &|b| dpapi(b, true), &|b| dpapi(b, false)) {
+            Ok(()) => self.token_in_json.set(false),
+            Err(e) => {
+                self.token_in_json.set(!token.is_empty());
+                message_box(self.hwnd.get(), &format!("The token could not be stored encrypted ({}). It is kept in projects.json instead.", e), MB_OK | MB_ICONWARNING);
+            }
         }
     }
 
@@ -1005,7 +1034,9 @@ impl App {
                 return;
             }
             let result = (|| {
-                let latest = get_latest(&*net, &owner, &repo, &token, true).map_err(|e| e.to_string());
+                let latest = get_latest(&*net, &owner, &repo, &token, true)
+                    .map(|r| r.map(|l| check_published(&*net, &owner, &repo, &token, None, l)))
+                    .map_err(|e| e.to_string());
                 let info = match fetch_repo_info(&*net, &owner, &repo, &token) {
                     Ok(i) => i,
                     Err(GitHubError::NotFound(m)) => return Err(m),
@@ -1028,13 +1059,13 @@ impl App {
             return;
         }
         let wanted = if only_selected { Some(self.selected_keys()) } else { None };
-        let snapshot: Vec<(String, Option<String>, String, String, bool, String)> = self
+        let snapshot: Vec<(String, Option<String>, String, String, bool, String, Option<Release>)> = self
             .data
             .borrow()
             .projects
             .iter()
             .filter(|p| wanted.as_ref().map_or(true, |k| k.contains(&project_key(p))))
-            .map(|p| (p.host.clone().unwrap_or_default(), p.kind.clone(), p.owner.clone(), p.repo.clone(), p.include_prereleases, project_key(p)))
+            .map(|p| (p.host.clone().unwrap_or_default(), p.kind.clone(), p.owner.clone(), p.repo.clone(), p.include_prereleases, project_key(p), p.latest.clone()))
             .collect();
         if snapshot.is_empty() {
             self.set_status(if only_selected { "Select one or more projects first." } else { "Nothing to check - add a project first." });
@@ -1048,9 +1079,13 @@ impl App {
             let mut results = Vec::new();
             let mut limit = None;
             let total = snapshot.len();
-            for (host, kind, owner, repo, inc, key) in snapshot {
+            for (host, kind, owner, repo, inc, key, prev) in snapshot {
                 match fetch_latest_for(&*net, &host, kind.as_deref(), &owner, &repo, &token, inc) {
-                    Ok(r) => results.push((key, r, None)),
+                    Ok(r) => {
+                        // a bare tag in the GitHub feed (Release not published yet) is marked, and looked at again later
+                        let r = if host.is_empty() { r.map(|l| check_published(&*net, &owner, &repo, &token, prev.as_ref(), l)) } else { r };
+                        results.push((key, r, None))
+                    }
                     Err(GitHubError::RateLimit(m)) => {
                         limit = Some(m); // a limit for the whole run, not an error of this project
                         break; // no point continuing
@@ -1178,6 +1213,26 @@ impl App {
         }
     }
 
+    /// Copies the Current release text of the selected projects (one line each) to the clipboard.
+    fn copy_version(&self) {
+        let keys = self.selected_keys();
+        if keys.is_empty() {
+            self.set_status("Select one or more projects first.");
+            return;
+        }
+        let (text, copied, skipped) = {
+            let d = self.data.borrow();
+            // keys are in list order; look each up so the order is kept
+            let sel: Vec<&Project> = keys.iter().filter_map(|k| d.projects.iter().find(|p| project_key(p) == *k)).collect();
+            copy_version_text(&sel)
+        };
+        if copied > 0 && !copy_to_clipboard(self.hwnd.get(), &text) {
+            self.set_status("Could not copy to the clipboard.");
+            return;
+        }
+        self.set_status(&copy_version_status(&text, copied, skipped));
+    }
+
     fn open_repo(&self) {
         if let Some(p) = self.first_selected() {
             shell_open(&safe_url(Some(&p.html_url), &project_base(&p), &repo_page(&p)));
@@ -1294,7 +1349,27 @@ impl App {
                 }
             },
         };
-        let (projects, skipped) = match parse_import(&raw) {
+        self.import_value(hwnd, &raw);
+    }
+
+    /// Restore from backup text (Google Drive): same checks and Merge / Replace question as Import.
+    pub fn import_text(&self, owner: HWND, text: &str) {
+        match serde_json::from_str::<serde_json::Value>(text.trim_start_matches('\u{feff}')) {
+            Ok(v) => self.import_value(owner, &v),
+            Err(e) => {
+                message_box(owner, &format!("Could not read the backup as JSON:\n{}", e), MB_OK | MB_ICONERROR);
+            }
+        }
+    }
+
+    /// The project list as written by Export (no token).
+    pub fn export_text(&self) -> String {
+        let payload = build_export(&self.data.borrow().projects, &now_iso());
+        serde_json::to_string_pretty(&payload).unwrap_or_default()
+    }
+
+    fn import_value(&self, hwnd: HWND, raw: &serde_json::Value) {
+        let (projects, skipped) = match parse_import(raw) {
             None => {
                 message_box(hwnd, "This file has no project list.", MB_OK | MB_ICONERROR);
                 return;
@@ -1365,6 +1440,7 @@ impl App {
             };
             add(M_OPEN, "Open release page", 0);
             add(M_REPO, "Open repository", 0);
+            add(M_COPYVER, "Copy version\tCtrl+C", 0);
             add(M_CHECKSEL, "Check selected", 0);
             add(M_SEEN, "Mark as seen", 0);
             AppendMenuW(menu, MF_SEPARATOR, 0, null());
@@ -1385,6 +1461,7 @@ impl App {
         match cmd {
             M_OPEN => self.open_release(),
             M_REPO => self.open_repo(),
+            M_COPYVER => self.copy_version(),
             M_SEEN => self.mark_seen(),
             M_CHECKSEL => self.check_projects(true),
             M_FAV => self.toggle_favorite(),
@@ -1844,12 +1921,8 @@ impl App {
                     st.stateMask = LVIS_SELECTED;
                     st.state = LVIS_SELECTED;
                     SendMessageW(c.list, LVM_SETITEMSTATE, usize::MAX, &st as *const LVITEMW as isize);
-                } else if k.wVKey == 0x41 /* A */ && GetKeyState(VK_CONTROL as i32) < 0 {
-                    // Ctrl+A: select every listed row (the list view does not do this by itself)
-                    let mut st: LVITEMW = std::mem::zeroed();
-                    st.stateMask = LVIS_SELECTED;
-                    st.state = LVIS_SELECTED;
-                    SendMessageW(c.list, LVM_SETITEMSTATE, usize::MAX, &st as *const LVITEMW as isize);
+                } else if k.wVKey == b'C' as u16 && GetKeyState(VK_CONTROL as i32) < 0 {
+                    self.copy_version();
                 }
                 0
             }
@@ -2169,6 +2242,9 @@ pub unsafe extern "system" fn main_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LP
             0
         }
         WM_STARTUP => {
+            if let Some(n) = app.startup_note.borrow_mut().take() {
+                app.set_status(&n);
+            }
             if app.data.borrow().settings.check_on_launch && !app.data.borrow().projects.is_empty() {
                 app.check_updates();
             }

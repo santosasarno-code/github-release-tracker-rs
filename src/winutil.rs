@@ -117,3 +117,24 @@ pub const SS_NOTIFY: u32 = 0x100;
 pub const SS_CENTERIMAGE: u32 = 0x200;
 pub const SS_ENDELLIPSIS: u32 = 0x4000;
 pub const EM_SETLIMIT: u32 = 197; // EM_SETLIMITTEXT
+
+/// Encrypts / decrypts with the Windows user's key (DPAPI): the result is useless on another
+/// computer or for another Windows user.
+pub fn dpapi(data: &[u8], protect: bool) -> Option<Vec<u8>> {
+    use windows_sys::Win32::Security::Cryptography::*;
+    unsafe {
+        let input = CRYPT_INTEGER_BLOB { cbData: data.len() as u32, pbData: data.as_ptr() as *mut u8 };
+        let mut out: CRYPT_INTEGER_BLOB = std::mem::zeroed();
+        let ok = if protect {
+            CryptProtectData(&input, w("GitHub Release Tracker").as_ptr(), null(), null(), null(), 0, &mut out)
+        } else {
+            CryptUnprotectData(&input, null_mut(), null(), null(), null(), 0, &mut out)
+        };
+        if ok == 0 || out.pbData.is_null() {
+            return None;
+        }
+        let v = std::slice::from_raw_parts(out.pbData, out.cbData as usize).to_vec();
+        LocalFree(out.pbData as *mut c_void);
+        Some(v)
+    }
+}
